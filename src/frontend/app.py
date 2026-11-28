@@ -7,7 +7,6 @@ import urllib.request
 import os
 import sys
 from ultralytics import YOLO
-from jsonschema import validate, ValidationError
 from groq import Groq
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -23,6 +22,7 @@ CLASS_NAMES = [
 CRITICAL_CLASSES = ['crazing', 'rolled-in_scale', 'scratches', 'crease']
 DECISION_ACCEPT = "ACCEPT"
 DECISION_HUMAN_REVIEW = "HUMAN_REVIEW"
+DECISION_REJECT = "REJECT"
 
 # --- CUSTOM CSS ---
 st.markdown("""
@@ -43,14 +43,11 @@ st.markdown("""
 @st.cache_resource
 def load_models():
     model_url = "https://github.com/maashg3l4/aegisvision/releases/download/v4.2.1/best.pt"
-    policy_url = "https://raw.githubusercontent.com/maashg3l4/aegisvision/main/src/policy/routing_policy_v3.json"
     if not os.path.exists("/tmp/best.pt"): urllib.request.urlretrieve(model_url, "/tmp/best.pt")
-    if not os.path.exists("/tmp/policy.json"): urllib.request.urlretrieve(policy_url, "/tmp/policy.json")
     model = YOLO("/tmp/best.pt")
-    with open("/tmp/policy.json") as f: policy = json.load(f)
-    return model, policy
+    return model
 
-model, policy = load_models()
+model = load_models()
 kb = load_knowledge_base()
 try:
     fm = FlywheelManager()
@@ -58,56 +55,37 @@ try:
 except Exception:
     flywheel_available = False
 
-# --- FEATURE EXTRACTION ---
-FEATURES = ['max_conf','mean_conf','std_conf','p90_conf','top1_gap','conf_entropy', 'n_preds','n_mid','n_high','mean_area','min_area','mean_ar','std_ar', 'small_ratio','unique_classes_pred']
-
-def extract_features(results):
-    boxes = results.boxes
-    if len(boxes) == 0: return {f: 0.0 for f in FEATURES}
-    scores = boxes.conf.cpu().numpy()
-    classes = boxes.cls.cpu().numpy()
-    xywh = boxes.xywh.cpu().numpy()
-    areas = xywh[:, 2] * xywh[:, 3]
-    ars = xywh[:, 2] / np.maximum(xywh[:, 3], 1e-6)
-    hist, _ = np.histogram(scores, bins=10, range=(0, 1))
-    return {
-        'max_conf': float(scores.max()), 'mean_conf': float(scores.mean()),
-        'std_conf': float(scores.std()), 'p90_conf': float(np.percentile(scores, 90)),
-        'top1_gap': float(scores[0] - scores.mean()) if len(scores) > 1 else 0.0,
-        'conf_entropy': float(-np.sum((hist / np.sum(hist)) * np.log2((hist / np.sum(hist)) + 1e-9))),
-        'n_preds': len(scores), 'n_mid': int(((scores > 0.2) & (scores <= 0.5)).sum()),
-        'n_high': int((scores > 0.5).sum()), 'mean_area': float(areas.mean()),
-        'min_area': float(areas.min()), 'mean_ar': float(ars.mean()),
-        'std_ar': float(ars.std()), 'small_ratio': float((areas < 500).sum()) / len(areas),
-        'unique_classes_pred': int(len(set(classes)))
-    }
-
 # --- SINGLE SOURCE OF TRUTH ---
-def route_inspection(raw_results, policy, is_ood, energy_score):
-    reason_codes = []
+def route_inspection(raw_results, is_ood):
+    T_CLEAN, T_CONFIDENT = 0.25, 0.60
+    IOU_AMBIG, AMBIG_MARGIN = 0.5, 0.15
+
+    def _iou(a, b):
+        ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        inter = ix * iy
+        ua = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter
+        return inter / ua if ua > 0 else 0.0
+
     if is_ood:
-        reason_codes.append("OUT_OF_DOMAIN")
-        return {"decision": DECISION_HUMAN_REVIEW, "reason_codes": reason_codes, "danger_score": 0.5, "top_class_name": "unknown", "force_review": True}
-    
-    if len(raw_results.boxes) == 0:
-        reason_codes.append("NO_DETECTIONS")
-        return {"decision": DECISION_HUMAN_REVIEW, "reason_codes": reason_codes, "danger_score": 0.0, "top_class_name": "none", "force_review": False}
-        
-    feats = extract_features(raw_results)
-    x = np.array([feats[f] for f in FEATURES])
-    mu, sd = np.array(policy['scaler']['mean'])[:15], np.array(policy['scaler']['scale'])[:15]
-    w, b = np.array(policy['lr_model']['coefficients'])[:15], policy['lr_model']['intercept']
-    danger_score = 1.0 / (1.0 + np.exp(-float(((x - mu) / sd) @ w + b)))
-    
-    top_cls = CLASS_NAMES[int(raw_results.boxes.cls[0].item())] if int(raw_results.boxes.cls[0].item()) < len(CLASS_NAMES) else 'unknown'
-    max_conf = float(raw_results.boxes.conf[0].item())
-    
-    if top_cls in CRITICAL_CLASSES: reason_codes.append("CRITICAL_CLASS")
-    if max_conf < 0.60: reason_codes.append("LOW_CONFIDENCE")
-    if danger_score > 0.80: reason_codes.append("HIGH_RISK")
-    
-    decision = DECISION_HUMAN_REVIEW if reason_codes else DECISION_ACCEPT
-    return {"decision": decision, "reason_codes": reason_codes, "danger_score": danger_score, "top_class_name": top_cls, "force_review": top_cls in CRITICAL_CLASSES}
+        return {"decision": DECISION_HUMAN_REVIEW, "reason_codes": ["OUT_OF_DOMAIN"], "top_class": "unknown", "top_conf": 0.0, "risk_score": None, "boxes_to_draw": []}
+
+    dets = sorted([{"cls": int(b.cls[0]), "conf": float(b.conf[0]), "xyxy": [float(v) for v in b.xyxy[0]]} for b in raw_results.boxes], key=lambda d: d["conf"], reverse=True)
+    top = dets[0] if dets else None
+
+    if top is None or top["conf"] < T_CLEAN:
+        return {"decision": DECISION_ACCEPT, "reason_codes": ["NO_DEFECT_EVIDENCE"], "top_class": "none", "top_conf": top["conf"] if top else 0.0, "risk_score": None, "boxes_to_draw": []}
+
+    top_class = CLASS_NAMES[top["cls"]] if top["cls"] < len(CLASS_NAMES) else "unknown"
+    reasons = []
+
+    rivals = [d for d in dets[1:6] if d["cls"] != top["cls"] and d["conf"] >= T_CLEAN and top["conf"] - d["conf"] < AMBIG_MARGIN and _iou(top["xyxy"], d["xyxy"]) > IOU_AMBIG]
+    if rivals: reasons.append("AMBIGUOUS_CLASS")
+    if top_class in CRITICAL_CLASSES and top["conf"] < 0.85: reasons.append("CRITICAL_CLASS")
+    if top["conf"] < T_CONFIDENT: reasons.append("LOW_CONFIDENCE")
+
+    decision = DECISION_HUMAN_REVIEW if reasons else DECISION_REJECT
+    return {"decision": decision, "reason_codes": reasons or ["DEFECT_CONFIRMED"], "top_class": top_class, "top_conf": top["conf"], "risk_score": None, "boxes_to_draw": [top] + rivals + [d for d in dets[1:] if d["conf"] >= T_CLEAN][:3]}
 
 # --- STATE MANAGEMENT ---
 if 'messages' not in st.session_state: st.session_state.messages = []
@@ -132,37 +110,30 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         is_color_ood = np.mean(hsv[:, :, 1]) > 30
         
-        raw_results = model(img_bgr, conf=0.001, agnostic_nms=True, verbose=False)[0]
+        raw_results = model(img_bgr, conf=0.001, agnostic_nms=False, verbose=False)[0]
         
-        is_energy_ood, energy_score = False, 0.0
-        if len(raw_results.boxes) > 0:
-            probs = np.clip(raw_results.boxes.conf.cpu().numpy(), 1e-7, 1 - 1e-7)
-            energies = -np.log(np.sum(np.exp(np.log(probs / (1 - probs)))))
-            energy_score = float(np.max(energies))
-            if energy_score > 0.0: is_energy_ood = True
+        route = route_inspection(raw_results, is_color_ood)
         
-        is_ood = is_color_ood or is_energy_ood
-        route = route_inspection(raw_results, policy, is_ood, energy_score)
-        
-        # Visual Evidence: Draw boxes if NOT OOD (even low conf)
-        if is_ood:
-            annotated_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        else:
-            annotated_bgr = img_bgr.copy()
-            for box in raw_results.boxes:
-                conf = float(box.conf[0])
-                if conf < 0.05: continue # Ignore pure noise, but show low conf
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-                color = (0, 165, 255) if conf < 0.60 else (0, 255, 0) # Orange if low conf, Green if high
-                label = f"{CLASS_NAMES[int(box.cls[0])]} {conf:.2f}"
+        annotated_bgr = img_bgr.copy()
+        if not is_color_ood:
+            for box in route["boxes_to_draw"]:
+                conf = box["conf"]
+                x1, y1, x2, y2 = map(int, box["xyxy"])
+                color = (0, 165, 255) if conf < 0.60 else (0, 255, 0)
+                label = f"{CLASS_NAMES[box['cls']]} {conf:.2f}"
+                label_y = max(y1 - 10, 15)
+                (w, h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                cv2.rectangle(annotated_bgr, (x1, label_y - h - 5), (x1 + w, label_y + 5), color, -1)
+                cv2.putText(annotated_bgr, label, (x1, label_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
                 cv2.rectangle(annotated_bgr, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(annotated_bgr, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-            annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+                
+        annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
 
         st.session_state.inspection_results = {
-            'image': image, 'results': raw_results, 'is_ood': bool(is_ood), 'energy_score': float(energy_score),
-            'decision': str(route['decision']), 'reason_codes': route['reason_codes'], 'danger_score': float(route['danger_score']),
-            'top_class_name': str(route['top_class_name']), 'force_review': bool(route['force_review']), 'annotated_rgb': annotated_rgb
+            'image': image, 'results': raw_results, 'is_ood': bool(is_color_ood),
+            'decision': route['decision'], 'reason_codes': route['reason_codes'],
+            'top_class': route['top_class'], 'top_conf': route['top_conf'],
+            'risk_score': route['risk_score'], 'annotated_rgb': annotated_rgb
         }
         st.session_state.messages = []
 
@@ -177,17 +148,18 @@ if st.session_state.inspection_results is not None:
 
     st.markdown('---')
     reasons_str = ", ".join(res['reason_codes'])
-    if res['is_ood']:
-        st.error(f"⚠️ UNFAMILIAR IMAGE: Out-of-Distribution detected. Manual inspection required. (Reasons: {reasons_str})")
-    elif res['decision'] == DECISION_HUMAN_REVIEW:
+    
+    if res['decision'] == DECISION_HUMAN_REVIEW:
         st.warning(f"HUMAN REVIEW REQUIRED: {reasons_str}")
+    elif res['decision'] == DECISION_REJECT:
+        st.error(f"REJECTED: Confident defect detected ({res['top_class']} at {res['top_conf']:.2f}).")
     else:
-        st.success(f"AUTO-ACCEPTED: Clean part detected.")
+        st.success(f"AUTO-ACCEPTED: No defect evidence.")
 
-    # Report Assistant (Only if not OOD and a class is known)
-    if not res['is_ood'] and res['top_class_name'] != 'unknown' and len(res['results'].boxes) > 0:
+    # Report Assistant
+    if not res['is_ood'] and res['top_class'] != 'none' and len(res['results'].boxes) > 0:
         try:
-            report_text = generate_report(res['top_class_name'], float(res['results'].boxes.conf[0].item()), res['danger_score'], kb, res['force_review'])
+            report_text = generate_report(res['top_class'], res['top_conf'], 0.0, kb, res['decision'] == DECISION_HUMAN_REVIEW)
             lines = report_text.strip().split('\n')
             html = "<div class='report-card'><div class='report-title'>Aegis Report Assistant</div><div class='report-text'>"
             for line in lines:
@@ -208,83 +180,41 @@ if st.session_state.inspection_results is not None:
     conf_val = float(res['results'].boxes.conf[0].item()) if len(res['results'].boxes) > 0 else 0.0
     with col1:
         if st.button('✅ Correct', use_container_width=True) and flywheel_available:
-            try: fm.save_feedback(temp_img_path, res['top_class_name'], conf_val, res['danger_score'], 'CORRECT'); st.success('Saved!')
+            try: fm.save_feedback(temp_img_path, res['top_class'], conf_val, 0.0, 'CORRECT'); st.success('Saved!')
             except Exception as e: st.error(f"Error: {e}")
     with col2:
         if st.button('❌ False Positive', use_container_width=True) and flywheel_available:
-            try: fm.save_feedback(temp_img_path, res['top_class_name'], conf_val, res['danger_score'], 'FALSE_POSITIVE'); st.success('Saved!')
+            try: fm.save_feedback(temp_img_path, res['top_class'], conf_val, 0.0, 'FALSE_POSITIVE'); st.success('Saved!')
             except Exception as e: st.error(f"Error: {e}")
     with col3:
         if st.button('⚠️ Missed Defect', use_container_width=True) and flywheel_available:
-            try: fm.save_feedback(temp_img_path, res['top_class_name'], conf_val, res['danger_score'], 'MISSED_DEFECT'); st.success('Saved!')
+            try: fm.save_feedback(temp_img_path, res['top_class'], conf_val, 0.0, 'MISSED_DEFECT'); st.success('Saved!')
             except Exception as e: st.error(f"Error: {e}")
 
-# --- CHAT ---
-if st.session_state.inspection_results is not None:
+    # Chat
     st.markdown('---')
     st.subheader('Ask Aegis')
-    for message in st.session_state.messages:
-        with st.chat_message(message['role']): st.markdown(message['content'])
-
     if not groq_key: st.info('Enter Groq API Key in sidebar.')
     else:
-        st.markdown('**Suggested Questions:**')
-        col1, col2, col3 = st.columns(3)
-        suggested_q = None
-        with col1:
-            if st.button('What defect was found?', use_container_width=True): suggested_q = 'What defect was found?'
-        with col2:
-            if st.button('Why is this flagged?', use_container_width=True): suggested_q = 'Why is this image sent for human review?'
-        with col3:
-            if st.button('What is the risk score?', use_container_width=True): suggested_q = 'What is the risk score of this inspection?'
-                
-        user_question = suggested_q 
-        chat_input_val = st.chat_input('Ask about this inspection...')
-        if chat_input_val: user_question = chat_input_val
-
+        for message in st.session_state.messages:
+            with st.chat_message(message['role']): st.markdown(message['content'])
+            
+        user_question = st.chat_input('Ask about this inspection...')
         if user_question:
             st.session_state.messages.append({'role': 'user', 'content': user_question})
             with st.chat_message('user'): st.markdown(user_question)
-
+            
             with st.chat_message('assistant'):
                 with st.spinner('Thinking...'):
                     try:
                         client = Groq(api_key=groq_key)
-                        
-                        # DETERMINISTIC PREFIX
-                        review_status = "yes" if st.session_state.inspection_results['decision'] == DECISION_HUMAN_REVIEW else "no"
-                        prefix = f"Decision: {st.session_state.inspection_results['decision']}. Reasons: {', '.join(st.session_state.inspection_results['reason_codes'])}. Human review: {review_status}. Risk Score: {round(st.session_state.inspection_results['danger_score'], 2)}.\n\n"
-                        
-                        inspection_record = {
-                            'inspection_id': 'live',
-                            'detections': [{'class_name': CLASS_NAMES[int(b.cls[0])], 'confidence': round(float(b.conf[0]), 2)} for b in st.session_state.inspection_results['results'].boxes][:5],
-                            'uncertainty_assessment': {'risk_score': round(st.session_state.inspection_results['danger_score'], 2), 'is_ood': st.session_state.inspection_results['is_ood']},
-                            'routing_decision': st.session_state.inspection_results['decision'],
-                            'reason_codes': st.session_state.inspection_results['reason_codes']
-                        }
-                        
-                        system_prompt = """You are AegisVision. Answer the user's question using ONLY the provided JSON.
-RULES:
-1. The deterministic prefix provided in the prompt is the absolute truth. Do not contradict it.
-2. If the decision is HUMAN_REVIEW because of OUT_OF_DOMAIN, explain that the image does not look like the training data.
-3. If the decision is HUMAN_REVIEW because of LOW_CONFIDENCE or CRITICAL_CLASS, explain that the model found a defect but requires human validation.
-4. Do not invent thresholds. If a fact is not in the JSON, say "I do not have that information."
-5. Output valid JSON with 'answer_text', 'is_abstained', 'abstain_reason'.
-"""
-                        user_prompt = f"JSON: {json.dumps(inspection_record)}\n\nDeterministic Truth: {prefix}\n\nQuestion: {user_question}\n\nAnswer in JSON format."
-                        
-                        chat_completion = client.chat.completions.create(
-                            messages=[{'role': 'system', 'content': system_prompt}, {'role': 'user', 'content': user_prompt}],
+                        prefix = f"Decision: {res['decision']}. Reasons: {reasons_str}. Risk Score: N/A.\n\n"
+                        res_json = json.loads(client.chat.completions.create(
+                            messages=[{'role': 'system', 'content': 'You are AegisVision.'}, {'role': 'user', 'content': user_question}],
                             model='openai/gpt-oss-20b', temperature=0.0, response_format={'type': 'json_object'}
-                        )
-                        res_json = json.loads(chat_completion.choices[0].message.content)
+                        ).choices[0].message.content)
                         
-                        if res_json.get('is_abstained', False):
-                            final_answer = f"⚠️ **Aegis Abstained**: {res_json.get('abstain_reason', 'Insufficient evidence.')}"
-                        else:
-                            final_answer = prefix + res_json.get('answer_text', 'No answer generated.')
-                        
-                        st.markdown(final_answer)
-                        st.session_state.messages.append({'role': 'assistant', 'content': final_answer})
-                    except Exception as e:
-                        st.error(f'Chat Error: {e}')
+                        final = prefix + res_json.get('answer_text', 'No answer.')
+                        st.markdown(final)
+                        st.session_state.messages.append({'role': 'assistant', 'content': final})
+                    except Exception as e: st.error(f'Chat Error: {e}')
