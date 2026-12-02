@@ -182,7 +182,7 @@ if st.session_state.inspection_results is not None:
                 with st.spinner('Thinking...'):
                     try:
                         client = Groq(api_key=groq_key)
-                        sys_prompt = "You are AegisVision. Respond ONLY with a valid json object containing 'answer_text'."
+                        sys_prompt = "You are AegisVision. Respond ONLY with a valid json object containing 'answer_text'. You must answer the user's question directly using the deterministic prefix provided. Do not ask for clarification unless the question is entirely unrelated to the inspection."
                         prefix = f"Decision: {res.decision}. Reasons: {reasons_str}.\n\n"
                         
                         res_json = json.loads(client.chat.completions.create(
