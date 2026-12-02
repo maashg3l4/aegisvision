@@ -15,6 +15,14 @@ from src.flywheel.manager import FlywheelManager
 from src.policy.routing import route_inspection, InspectionResult
 from src.policy.thresholds import *
 
+# --- GLOBAL CONSTANTS ---
+CLASS_NAMES = [
+    'crazing', 'inclusion', 'patches', 'pitted_surface', 'rolled-in_scale', 'scratches',
+    'punching_hole', 'welding_line', 'crescent_gap', 'water_spot', 'oil_spot',
+    'silk_spot', 'rolled_pit', 'crease', 'waist_folding', 'dents', 'macular'
+]
+
+
 # --- CUSTOM CSS ---
 st.markdown("""
 <style>
