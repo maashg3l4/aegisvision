@@ -19,7 +19,7 @@ SATURATION_THRESHOLD = 30.0
 # --- OOD Gate (Feature Distance) ---
 # We will use Euclidean distance to the mean embedding (stable)
 # Placeholder threshold; will calibrate after running validation.
-FEATURE_DISTANCE_THRESHOLD = 150.0 
+FEATURE_DISTANCE_THRESHOLD = 4.0 # Calibrated from In-Domain (max 2.19) vs OOD (min 7.30) 
 
 # --- Routing Enums ---
 DECISION_ACCEPT = "ACCEPT" # DISABLED for now

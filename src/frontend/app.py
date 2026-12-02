@@ -14,6 +14,25 @@ from src.report_assistant.generator import generate_report, load_knowledge_base
 from src.flywheel.manager import FlywheelManager
 from src.policy.routing import route_inspection, InspectionResult
 from src.policy.thresholds import *
+import torch
+
+# Load OOD stats at startup
+OOD_STATS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src", "policy", "ood_stats.json")
+with open(OOD_STATS_PATH, "r") as f:
+    OOD_MEAN = np.array(json.load(f)["mean"])
+
+# Register hook to extract features
+yolo_features = {}
+def _hook_fn(module, input, output):
+    yolo_features['embed'] = torch.nn.functional.adaptive_avg_pool2d(output, (1, 1)).squeeze(-1).squeeze(-1)
+
+model.model.model[10].register_forward_hook(_hook_fn)
+
+def get_feature_distance(img_bgr):
+    _ = model(img_bgr, verbose=False)
+    emb = yolo_features['embed'].cpu().numpy().flatten()
+    return float(np.linalg.norm(emb - OOD_MEAN))
+
 
 # --- GLOBAL CONSTANTS ---
 CLASS_NAMES = [
@@ -77,11 +96,14 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
         
         raw_results = model(img_bgr, conf=0.001, agnostic_nms=False, verbose=False)[0]
         
+        # Calculate actual feature distance
+        feature_distance = get_feature_distance(img_bgr)
+        
         # Call the new Router
         res = route_inspection(
             raw_results=raw_results, 
             is_color_ood=is_color_ood, 
-            feature_distance=0.0, # Placeholder until we calibrate
+            feature_distance=feature_distance,
             class_names=CLASS_NAMES
         )
         
