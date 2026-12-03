@@ -6,33 +6,15 @@ import json
 import urllib.request
 import os
 import sys
+import torch
 from ultralytics import YOLO
 from groq import Groq
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from src.report_assistant.generator import generate_report, load_knowledge_base
 from src.flywheel.manager import FlywheelManager
-from src.policy.routing import route_inspection, InspectionResult
+from src.policy.routing import route_inspection
 from src.policy.thresholds import *
-import torch
-
-# Load OOD stats at startup
-OOD_STATS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src", "policy", "ood_stats.json")
-with open(OOD_STATS_PATH, "r") as f:
-    OOD_MEAN = np.array(json.load(f)["mean"])
-
-# Register hook to extract features
-yolo_features = {}
-def _hook_fn(module, input, output):
-    yolo_features['embed'] = torch.nn.functional.adaptive_avg_pool2d(output, (1, 1)).squeeze(-1).squeeze(-1)
-
-model.model.model[10].register_forward_hook(_hook_fn)
-
-def get_feature_distance(img_bgr):
-    _ = model(img_bgr, verbose=False)
-    emb = yolo_features['embed'].cpu().numpy().flatten()
-    return float(np.linalg.norm(emb - OOD_MEAN))
-
 
 # --- GLOBAL CONSTANTS ---
 CLASS_NAMES = [
@@ -40,7 +22,6 @@ CLASS_NAMES = [
     'punching_hole', 'welding_line', 'crescent_gap', 'water_spot', 'oil_spot',
     'silk_spot', 'rolled_pit', 'crease', 'waist_folding', 'dents', 'macular'
 ]
-
 
 # --- CUSTOM CSS ---
 st.markdown("""
@@ -57,6 +38,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# --- LOAD MODEL FIRST ---
 @st.cache_resource
 def load_models():
     model_path = "/tmp/best.pt"
@@ -66,6 +48,23 @@ def load_models():
     return YOLO(model_path)
 
 model = load_models()
+
+# --- THEN REGISTER THE HOOK ---
+OOD_STATS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src", "policy", "ood_stats.json")
+with open(OOD_STATS_PATH, "r") as f:
+    OOD_MEAN = np.array(json.load(f)["mean"])
+
+yolo_features = {}
+def _hook_fn(module, input, output):
+    yolo_features['embed'] = torch.nn.functional.adaptive_avg_pool2d(output, (1, 1)).squeeze(-1).squeeze(-1)
+
+model.model.model[10].register_forward_hook(_hook_fn)
+
+def get_feature_distance(img_bgr):
+    _ = model(img_bgr, verbose=False)
+    emb = yolo_features['embed'].cpu().numpy().flatten()
+    return float(np.linalg.norm(emb - OOD_MEAN))
+
 kb = load_knowledge_base()
 try:
     fm = FlywheelManager()
@@ -76,6 +75,7 @@ except Exception:
 if 'messages' not in st.session_state: st.session_state.messages = []
 if 'inspection_results' not in st.session_state: st.session_state.inspection_results = None
 
+# --- UI ---
 st.title('AegisVision: Defect Inspection Assistant')
 groq_key = st.secrets.get('GROQ_API_KEY', '')
 if not groq_key:
@@ -94,12 +94,11 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         is_color_ood = np.mean(hsv[:, :, 1]) > SATURATION_THRESHOLD
         
-        raw_results = model(img_bgr, conf=0.001, agnostic_nms=False, verbose=False)[0]
-        
-        # Calculate actual feature distance
+        # Calculate feature distance
         feature_distance = get_feature_distance(img_bgr)
         
-        # Call the new Router
+        raw_results = model(img_bgr, conf=0.001, agnostic_nms=False, verbose=False)[0]
+        
         res = route_inspection(
             raw_results=raw_results, 
             is_color_ood=is_color_ood, 
@@ -113,7 +112,6 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
             for box in res.boxes_to_draw:
                 conf = box["conf"]
                 x1, y1, x2, y2 = map(int, box["xyxy"])
-                # Color coding based on decision
                 color = (0, 165, 255) if res.decision == DECISION_HUMAN_REVIEW else (0, 255, 0)
                 label = f"{CLASS_NAMES[box['cls']]} {conf:.2f}"
                 label_y = max(y1 - 10, 15)
@@ -129,6 +127,7 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
         }
         st.session_state.messages = []
 
+# --- RENDER RESULTS ---
 if st.session_state.inspection_results is not None:
     data = st.session_state.inspection_results
     res = data['res']
@@ -142,7 +141,6 @@ if st.session_state.inspection_results is not None:
     st.markdown('---')
     reasons_str = ", ".join(res.reason_codes)
     
-    # THE FIX: Banner renders ONLY from res.decision
     if res.decision == DECISION_REJECT:
         st.error(f"REJECTED: Confident defect detected ({res.top_class} at {res.top_conf:.2f}).")
     else:
@@ -153,7 +151,6 @@ if st.session_state.inspection_results is not None:
         else:
             st.warning(f"HUMAN REVIEW REQUIRED: {reasons_str}")
 
-    # Report Assistant
     if not res.is_ood and res.top_class != 'none':
         try:
             report_text = generate_report(res.top_class, res.top_conf, res.decision, res.reason_codes, kb)
