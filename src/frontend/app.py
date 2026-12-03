@@ -38,31 +38,37 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- LOAD MODEL FIRST ---
+# --- LOAD MODEL & OOD STATS ---
 @st.cache_resource
 def load_models():
     model_path = "/tmp/best.pt"
     model_url = "https://github.com/maashg3l4/aegisvision/releases/download/v4.2.1/best.pt"
     if not os.path.exists(model_path): 
         urllib.request.urlretrieve(model_url, model_path)
-    return YOLO(model_path)
+    
+    ood_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src", "policy", "ood_stats.json")
+    with open(ood_path, "r") as f:
+        ood_mean = np.array(json.load(f)["mean"])
+        
+    return YOLO(model_path), ood_mean
 
-model = load_models()
-
-# --- THEN REGISTER THE HOOK ---
-OOD_STATS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src", "policy", "ood_stats.json")
-with open(OOD_STATS_PATH, "r") as f:
-    OOD_MEAN = np.array(json.load(f)["mean"])
-
-yolo_features = {}
-def _hook_fn(module, input, output):
-    yolo_features['embed'] = torch.nn.functional.adaptive_avg_pool2d(output, (1, 1)).squeeze(-1).squeeze(-1)
-
-model.model.model[10].register_forward_hook(_hook_fn)
+model, OOD_MEAN = load_models()
 
 def get_feature_distance(img_bgr):
-    _ = model(img_bgr, verbose=False)
-    emb = yolo_features['embed'].cpu().numpy().flatten()
+    """Manual extraction to avoid flaky hooks."""
+    # Preprocess image to tensor (B, 3, 640, 640)
+    img_tensor = model.preprocess(img_bgr)
+    
+    with torch.no_grad():
+        x = img_tensor
+        # Run through layers 0 to 10 (Layer 10 is C2PSA)
+        for i in range(11):
+            x = model.model.model[i](x)
+            
+        # Global Average Pooling
+        embed = torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1)
+        emb = embed.cpu().numpy().flatten()
+        
     return float(np.linalg.norm(emb - OOD_MEAN))
 
 kb = load_knowledge_base()
@@ -94,7 +100,7 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         is_color_ood = np.mean(hsv[:, :, 1]) > SATURATION_THRESHOLD
         
-        # Calculate feature distance
+        # Calculate feature distance manually
         feature_distance = get_feature_distance(img_bgr)
         
         raw_results = model(img_bgr, conf=0.001, agnostic_nms=False, verbose=False)[0]
@@ -106,7 +112,6 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
             class_names=CLASS_NAMES
         )
         
-        # Drawing
         annotated_bgr = img_bgr.copy()
         if not res.is_ood:
             for box in res.boxes_to_draw:
@@ -145,7 +150,7 @@ if st.session_state.inspection_results is not None:
         st.error(f"REJECTED: Confident defect detected ({res.top_class} at {res.top_conf:.2f}).")
     else:
         if res.is_ood:
-            st.error(f"UNFAMILIAR IMAGE: Out-of-Distribution detected. Manual inspection required.")
+            st.error(f"UNFAMILIAR IMAGE: Out-of-Distribution detected (Dist: {res.ood_score:.2f}). Manual inspection required.")
         elif res.reason_codes == ["NO_DEFECT_EVIDENCE_ADVISORY"]:
             st.info("NO DEFECT DETECTED (ADVISORY): Model found no evidence, but human sign-off is required.")
         else:
