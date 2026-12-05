@@ -13,7 +13,7 @@ from groq import Groq
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from src.report_assistant.generator import generate_report, load_knowledge_base
 from src.flywheel.manager import FlywheelManager
-from src.policy.routing import route_inspection
+from src.policy.routing import route_inspection, InspectionResult
 from src.policy.thresholds import *
 
 # --- GLOBAL CONSTANTS ---
@@ -47,17 +47,30 @@ def load_models():
         urllib.request.urlretrieve(model_url, model_path)
     
     ood_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src", "policy", "ood_stats.json")
-    with open(ood_path, "r") as f:
-        ood_stats = json.load(f)
+    try:
+        with open(ood_path, "r") as f:
+            ood_stats = json.load(f)
+    except Exception:
+        ood_stats = None
         
     return YOLO(model_path), ood_stats
 
 model, OOD_STATS = load_models()
 
 def get_feature_embedding(img_bgr):
-    # Use the official model.embed() method to get features from layer 10
     embeddings = model.embed(img_bgr, embed=[10]) 
     return embeddings[0].cpu().numpy().flatten()
+
+def _detection_only(raw, min_conf=0.25):
+    dets = sorted([{"cls": int(b.cls[0]), "conf": float(b.conf[0]), "xyxy": [float(v) for v in b.xyxy[0]]} for b in raw.boxes], key=lambda d: d["conf"], reverse=True)
+    top = dets[0] if dets and dets[0]["conf"] >= min_conf else None
+    return InspectionResult(
+        decision=DECISION_HUMAN_REVIEW,
+        reason_codes=["OOD_GATE_UNAVAILABLE", "DEFECT_SUGGESTED" if top else "NO_DEFECT_EVIDENCE_ADVISORY"],
+        top_class=CLASS_NAMES[top["cls"]] if top else "none",
+        top_conf=top["conf"] if top else 0.0,
+        boxes_to_draw=dets[:4] if top else [],
+        is_ood=False, ood_score=0.0)
 
 kb = load_knowledge_base()
 try:
@@ -88,18 +101,34 @@ if st.button('Run Inspection', use_container_width=True) and uploaded_file is no
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         is_color_ood = np.mean(hsv[:, :, 1]) > SATURATION_THRESHOLD
         
-        # Calculate feature embedding
-        feature_embedding = get_feature_embedding(img_bgr)
-        
         raw_results = model(img_bgr, conf=0.001, agnostic_nms=False, verbose=False)[0]
+        feature_distance, gate_err = None, None
         
-        res = route_inspection(
-            raw_results=raw_results, 
-            is_color_ood=is_color_ood, 
-            feature_embedding=feature_embedding,
-            class_means=OOD_STATS["class_means"],
-            class_names=CLASS_NAMES
-        )
+        if OOD_STATS is not None and "mean" in OOD_STATS:
+            try:
+                emb = get_feature_embedding(img_bgr)
+                mean = np.asarray(OOD_STATS["mean"], dtype=np.float32)
+                if emb.shape == mean.shape:
+                    feature_distance = float(np.linalg.norm(emb - mean))
+                    st.sidebar.caption(f"Feature distance: {feature_distance:.2f} (threshold {FEATURE_DISTANCE_THRESHOLD})")
+                else:
+                    gate_err = f"Shape mismatch: {emb.shape} vs {mean.shape}"
+            except Exception as e:
+                gate_err = str(e)
+        else:
+            gate_err = "Missing 'mean' key in ood_stats.json"
+
+        if feature_distance is not None:
+            res = route_inspection(
+                raw_results=raw_results, 
+                is_color_ood=is_color_ood, 
+                feature_distance=feature_distance, 
+                class_names=CLASS_NAMES
+            )
+        else:
+            if gate_err:
+                st.sidebar.warning(f"OOD gate offline: {gate_err}")
+            res = _detection_only(raw_results)
         
         annotated_bgr = img_bgr.copy()
         if not res.is_ood:
@@ -138,7 +167,9 @@ if st.session_state.inspection_results is not None:
     if res.decision == DECISION_REJECT:
         st.error(f"REJECTED: Confident defect detected ({res.top_class} at {res.top_conf:.2f}).")
     else:
-        if res.is_ood:
+        if res.reason_codes == ["OOD_GATE_UNAVAILABLE"]:
+            st.warning("HUMAN REVIEW REQUIRED: OOD Gate is offline. Cannot verify image.")
+        elif res.is_ood:
             st.error(f"UNFAMILIAR IMAGE: Out-of-Distribution detected (Dist: {res.ood_score:.2f}). Manual inspection required.")
         elif res.reason_codes == ["NO_DEFECT_EVIDENCE_ADVISORY"]:
             st.info("NO DEFECT DETECTED (ADVISORY): Model found no evidence, but human sign-off is required.")

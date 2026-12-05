@@ -95,7 +95,7 @@ def route_inspection(raw_results, is_color_ood, feature_distance, class_names):
         reason_codes=reasons,
         top_class=top_class,
         top_conf=top_conf,
-        boxes_to_draw=[top] + rivals + [d for d in dets[1:] if d["conf"] >= T_CLEAN][:3],
+        boxes_to_draw=([top] if top["conf"] >= T_CLEAN else []) + rivals + [d for d in dets[1:] if d["conf"] >= T_CLEAN][:3],
         is_ood=False,
         ood_score=feature_distance
     )
