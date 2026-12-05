@@ -19,7 +19,12 @@ SATURATION_THRESHOLD = 30.0
 # --- OOD Gate (Feature Distance) ---
 # We will use Euclidean distance to the mean embedding (stable)
 # Placeholder threshold; will calibrate after running validation.
-FEATURE_DISTANCE_THRESHOLD = 4.0 # Calibrated from In-Domain (max 2.19) vs OOD (min 7.30) 
+# --- OOD Gate (Feature Distance: L2 to stored global mean, YOLO layer 10 embedding) ---
+# Calibrated 2026-12 on weights sha256 4761e20f0f5c0b60 (v4.2.1 asset):
+#   in-domain val (n=400): p50 3.35, p95 5.30, p99 6.13, max 8.25
+#   off-domain (n=20): AUROC 0.999; all above the in-domain p95
+# Provisional threshold = in-domain p99 (~1% false flag).
+FEATURE_DISTANCE_THRESHOLD = 6.2 
 
 # --- Routing Enums ---
 DECISION_ACCEPT = "ACCEPT" # DISABLED for now
